@@ -20,6 +20,7 @@ var cacheManager *cache.Cache[string]
 var keyPrefix string
 var cacheType Type
 var redisClient *redis.Client
+var opTimeout time.Duration
 
 const defaultPrefix = "default"
 
@@ -36,6 +37,11 @@ type Config struct {
 	Type     Type
 	RedisURL string
 	PoolSize int
+
+	// OpTimeout bounds one cache operation on redis as a whole: waiting for a
+	// connection, dialing, the handshake, the command and its retries. 0 leaves
+	// go-redis's own per-step timeouts. Local caches ignore it.
+	OpTimeout time.Duration
 }
 
 func Initialize(c *Config) {
@@ -46,6 +52,7 @@ func Initialize(c *Config) {
 	}
 
 	var cacheStore store.StoreInterface
+	opTimeout = 0
 
 	switch c.Type {
 	case TypeLocal:
@@ -63,10 +70,18 @@ func Initialize(c *Config) {
 		if len(c.RedisURL) == 0 {
 			panic(fmt.Errorf("initialization with redis needs redis url"))
 		}
-		redisClient = redis.NewClient(&redis.Options{
+		opts := &redis.Options{
 			Addr:     c.RedisURL,
 			PoolSize: c.PoolSize,
-		})
+		}
+		if c.OpTimeout > 0 {
+			opTimeout = c.OpTimeout
+			opts.ContextTimeoutEnabled = true
+			// go-redis redials in the background once the pool has failed often
+			// enough, outside any caller's context; DialTimeout is what bounds it.
+			opts.DialTimeout = c.OpTimeout
+		}
+		redisClient = redis.NewClient(opts)
 		cacheStore = redis_store.NewRedis(redisClient)
 	default:
 		panic(fmt.Errorf("unknown cache type"))
@@ -88,6 +103,13 @@ func compose(key string) string {
 	return keyPrefix + ":" + key
 }
 
+func withOpTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if opTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, opTimeout)
+}
+
 func marshal(val interface{}) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(val); err != nil {
@@ -105,6 +127,8 @@ func Set(ctx context.Context, key string, value interface{}) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := withOpTimeout(ctx)
+	defer cancel()
 	return cacheManager.Set(ctx, compose(key), string(data))
 }
 
@@ -113,6 +137,8 @@ func SetWithTTL(ctx context.Context, key string, value interface{}, ttl time.Dur
 	if err != nil {
 		return err
 	}
+	ctx, cancel := withOpTimeout(ctx)
+	defer cancel()
 	return cacheManager.Set(ctx, compose(key), string(data), store.WithExpiration(ttl))
 }
 
@@ -131,6 +157,8 @@ func MSetWithTTL(ctx context.Context, values map[string]interface{}, ttl time.Du
 	}
 
 	if cacheType == TypeRedis && redisClient != nil {
+		ctx, cancel := withOpTimeout(ctx)
+		defer cancel()
 		_, err := redisClient.Pipelined(ctx, func(pipe redis.Pipeliner) error {
 			for key, data := range encoded {
 				pipe.Set(ctx, compose(key), data, ttl)
@@ -149,6 +177,8 @@ func MSetWithTTL(ctx context.Context, values map[string]interface{}, ttl time.Du
 }
 
 func Get(ctx context.Context, key string, container interface{}) error {
+	ctx, cancel := withOpTimeout(ctx)
+	defer cancel()
 	data, err := cacheManager.Get(ctx, compose(key))
 	if err != nil && err.Error() == store.NOT_FOUND_ERR {
 		return ErrorNotFound
@@ -159,6 +189,8 @@ func Get(ctx context.Context, key string, container interface{}) error {
 }
 
 func Delete(ctx context.Context, key string) error {
+	ctx, cancel := withOpTimeout(ctx)
+	defer cancel()
 	return cacheManager.Delete(ctx, compose(key))
 }
 
@@ -200,6 +232,8 @@ func mgetRedis[T any](ctx context.Context, keys []string) ([]T, error) {
 		composedKeys[i] = compose(key)
 	}
 
+	ctx, cancel := withOpTimeout(ctx)
+	defer cancel()
 	// Use Redis MGET
 	vals, err := redisClient.MGet(ctx, composedKeys...).Result()
 	if err != nil {

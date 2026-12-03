@@ -9,6 +9,7 @@ Cache library for Apen services
 | `Type` | `TypeLocal`（ristretto）或 `TypeRedis` |
 | `RedisURL` | `TypeRedis` 必填 |
 | `PoolSize` | Redis 連線池大小；0 沿用 go-redis 預設（每個 `GOMAXPROCS` 10 條） |
+| `OpTimeout` | 單次 Redis 操作的總期限，含等連線、建立連線、交握、指令與重試；0 沿用 go-redis 各步驟的預設。`TypeLocal` 不使用 |
 
 ## API
 
