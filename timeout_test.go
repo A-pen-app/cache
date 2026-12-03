@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -152,22 +153,24 @@ func TestRecoversWhileAProbeIsStuck(t *testing.T) {
 
 	up := make(chan struct{})
 	probing := make(chan struct{}, 1)
-	o := redisClient.Options()
-	o.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	opts := *redisClient.Options()
+	dialTimeout := opts.DialTimeout
+	opts.Dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		select {
 		case <-up:
 			return (&net.Dialer{}).DialContext(ctx, network, addr)
 		default:
 		}
-		// Every op's context is tagged; a probe's is not.
-		if ctx.Value(callerKey{}) == nil {
+		// Newer go-redis dials for callers on a background context too, so only
+		// the stack tells a probe apart.
+		if strings.Contains(string(debug.Stack()), "tryDial") {
 			select {
 			case probing <- struct{}{}:
 			default:
 			}
 		}
 		// A dial into a black hole ends only by its own limits.
-		limit := time.NewTimer(redisClient.Options().DialTimeout)
+		limit := time.NewTimer(dialTimeout)
 		defer limit.Stop()
 		select {
 		case <-ctx.Done():
@@ -176,14 +179,13 @@ func TestRecoversWhileAProbeIsStuck(t *testing.T) {
 			return nil, errors.New("dial timeout")
 		}
 	}
-	opts := *o
 	redisClient.Close()
 	redisClient = redis.NewClient(&opts)
 	cacheStoreFor(redisClient)
 
 	get := func() error {
 		var v int
-		return Get(context.WithValue(context.Background(), callerKey{}, true), "k", &v)
+		return Get(context.Background(), "k", &v)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for stuck := false; !stuck; {
@@ -211,8 +213,6 @@ func TestRecoversWhileAProbeIsStuck(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
-
-type callerKey struct{}
 
 func cacheStoreFor(c *redis.Client) {
 	cacheManager = gocache.New[string](redis_store.NewRedis(c))
