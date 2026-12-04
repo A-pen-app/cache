@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/gob"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/ristretto"
@@ -20,6 +21,8 @@ var cacheManager *cache.Cache[string]
 var keyPrefix string
 var cacheType Type
 var redisClient *redis.Client
+var localCache *ristretto.Cache
+var localNX sync.Mutex
 var opTimeout time.Duration
 
 const defaultPrefix = "default"
@@ -65,6 +68,7 @@ func Initialize(c *Config) {
 		if err != nil {
 			panic(err)
 		}
+		localCache = ristrettoCache
 		cacheStore = ristretto_store.NewRistretto(ristrettoCache)
 	case TypeRedis:
 		if len(c.RedisURL) == 0 {
@@ -119,7 +123,10 @@ func marshal(val interface{}) ([]byte, error) {
 }
 
 func unmarshal(data []byte, container interface{}) error {
-	return gob.NewDecoder(bytes.NewReader(data)).Decode(container)
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(container); err != nil {
+		return fmt.Errorf("%w: %w", ErrorDecode, err)
+	}
+	return nil
 }
 
 func Set(ctx context.Context, key string, value interface{}) error {
@@ -140,6 +147,36 @@ func SetWithTTL(ctx context.Context, key string, value interface{}, ttl time.Dur
 	ctx, cancel := withOpTimeout(ctx)
 	defer cancel()
 	return cacheManager.Set(ctx, compose(key), string(data), store.WithExpiration(ttl))
+}
+
+// SetNXWithTTL writes the key only if it does not exist, and reports whether it
+// did. With concurrent callers exactly one of them writes.
+//
+// An error leaves it unknown: a write that timed out may still reach Redis. So,
+// rarely, does a false: go-redis may send a command again after losing the
+// connection, and then finds its own write. A caller that must know stores a
+// value of its own and reads it back.
+func SetNXWithTTL(ctx context.Context, key string, value interface{}, ttl time.Duration) (bool, error) {
+	data, err := marshal(value)
+	if err != nil {
+		return false, err
+	}
+	if cacheType == TypeRedis && redisClient != nil {
+		ctx, cancel := withOpTimeout(ctx)
+		defer cancel()
+		return redisClient.SetNX(ctx, compose(key), string(data), ttl).Result()
+	}
+
+	localNX.Lock()
+	defer localNX.Unlock()
+	if _, found := localCache.Get(compose(key)); found {
+		return false, nil
+	}
+	if err := cacheManager.Set(ctx, compose(key), string(data), store.WithExpiration(ttl)); err != nil {
+		return false, err
+	}
+	localCache.Wait() // ristretto applies writes later; the next caller must see this one
+	return true, nil
 }
 
 func MSetWithTTL(ctx context.Context, values map[string]interface{}, ttl time.Duration) error {

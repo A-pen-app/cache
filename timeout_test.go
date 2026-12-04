@@ -78,12 +78,13 @@ func TestOpTimeoutBoundsEveryOperation(t *testing.T) {
 		"slow handshake": func(t *testing.T) string { return listen(t, slowHandshake) },
 	}
 	ops := map[string]func(context.Context) error{
-		"Set":         func(ctx context.Context) error { return Set(ctx, "k", 1) },
-		"SetWithTTL":  func(ctx context.Context) error { return SetWithTTL(ctx, "k", 1, time.Minute) },
-		"MSetWithTTL": func(ctx context.Context) error { return MSetWithTTL(ctx, map[string]interface{}{"k": 1}, time.Minute) },
-		"Get":         func(ctx context.Context) error { var v int; return Get(ctx, "k", &v) },
-		"MGet":        func(ctx context.Context) error { _, err := MGet[int](ctx, []string{"k"}); return err },
-		"Delete":      func(ctx context.Context) error { return Delete(ctx, "k") },
+		"Set":          func(ctx context.Context) error { return Set(ctx, "k", 1) },
+		"SetWithTTL":   func(ctx context.Context) error { return SetWithTTL(ctx, "k", 1, time.Minute) },
+		"SetNXWithTTL": func(ctx context.Context) error { _, err := SetNXWithTTL(ctx, "k", 1, time.Minute); return err },
+		"MSetWithTTL":  func(ctx context.Context) error { return MSetWithTTL(ctx, map[string]interface{}{"k": 1}, time.Minute) },
+		"Get":          func(ctx context.Context) error { var v int; return Get(ctx, "k", &v) },
+		"MGet":         func(ctx context.Context) error { _, err := MGet[int](ctx, []string{"k"}); return err },
+		"Delete":       func(ctx context.Context) error { return Delete(ctx, "k") },
 	}
 	for server, addr := range servers {
 		for op, run := range ops {
