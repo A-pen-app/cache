@@ -23,7 +23,7 @@ var cacheType Type
 var redisClient *redis.Client
 var localCache *ristretto.Cache
 var localNX sync.Mutex
-var opTimeout, longOpTimeout time.Duration
+var opTimeout, longOpTimeout, detachTimeout time.Duration
 
 const defaultPrefix = "default"
 
@@ -61,7 +61,7 @@ func Initialize(c *Config) {
 	}
 
 	var cacheStore store.StoreInterface
-	opTimeout, longOpTimeout = 0, 0
+	opTimeout, longOpTimeout, detachTimeout = 0, 0, 0
 	if c.LongOpTimeout != 0 && (c.OpTimeout <= 0 || c.LongOpTimeout < c.OpTimeout) {
 		panic(fmt.Errorf("cache: LongOpTimeout %v needs an OpTimeout no longer than it, got %v", c.LongOpTimeout, c.OpTimeout))
 	}
@@ -90,6 +90,7 @@ func Initialize(c *Config) {
 		if c.OpTimeout > 0 {
 			opTimeout = c.OpTimeout
 			longOpTimeout = max(c.LongOpTimeout, c.OpTimeout)
+			detachTimeout = max(minDetachTimeout, longOpTimeout)
 			opts.ContextTimeoutEnabled = true
 			// go-redis redials in the background once the pool has failed often
 			// enough, outside any caller's context; DialTimeout is what bounds it.
@@ -139,6 +140,45 @@ func withOpTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, opTimeout)
 }
 
+// minDetachTimeout is how long a Redis command may at least go on after its
+// caller stopped waiting.
+const minDetachTimeout = time.Second
+
+type result[T any] struct {
+	v   T
+	err error
+}
+
+// run calls fn on Redis. The caller waits OpTimeout (LongOpTimeout under
+// WithLongOpTimeout) or until ctx ends, while fn goes on in the background for
+// up to detachTimeout, ctx's cancellation aside. A connection that a slow
+// network keeps from finishing its handshake within OpTimeout is then still
+// set up and pooled, instead of being thrown away on every try: after a stall,
+// on a link of 20ms or more, that was the difference between recovering and
+// failing every operation. So a write the caller saw time out may still reach
+// Redis up to detachTimeout later.
+func run[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+	if opTimeout <= 0 {
+		return fn(ctx)
+	}
+	wait, cancel := withOpTimeout(ctx)
+	defer cancel()
+	done := make(chan result[T], 1) // a late fn must not block
+	go func() {
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
+		defer cancel()
+		v, err := fn(bg)
+		done <- result[T]{v, err}
+	}()
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-wait.Done():
+		var zero T
+		return zero, wait.Err()
+	}
+}
+
 func marshal(val interface{}) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(val); err != nil {
@@ -159,9 +199,11 @@ func Set(ctx context.Context, key string, value interface{}) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := withOpTimeout(ctx)
-	defer cancel()
-	return cacheManager.Set(ctx, compose(key), string(data))
+	m := cacheManager
+	_, err = run(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, m.Set(ctx, compose(key), string(data))
+	})
+	return err
 }
 
 func SetWithTTL(ctx context.Context, key string, value interface{}, ttl time.Duration) error {
@@ -169,9 +211,11 @@ func SetWithTTL(ctx context.Context, key string, value interface{}, ttl time.Dur
 	if err != nil {
 		return err
 	}
-	ctx, cancel := withOpTimeout(ctx)
-	defer cancel()
-	return cacheManager.Set(ctx, compose(key), string(data), store.WithExpiration(ttl))
+	m := cacheManager
+	_, err = run(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, m.Set(ctx, compose(key), string(data), store.WithExpiration(ttl))
+	})
+	return err
 }
 
 // SetNXWithTTL writes the key only if it does not exist, and reports whether it
@@ -187,9 +231,10 @@ func SetNXWithTTL(ctx context.Context, key string, value interface{}, ttl time.D
 		return false, err
 	}
 	if cacheType == TypeRedis && redisClient != nil {
-		ctx, cancel := withOpTimeout(ctx)
-		defer cancel()
-		return redisClient.SetNX(ctx, compose(key), string(data), ttl).Result()
+		c := redisClient
+		return run(ctx, func(ctx context.Context) (bool, error) {
+			return c.SetNX(ctx, compose(key), string(data), ttl).Result()
+		})
 	}
 
 	localNX.Lock()
@@ -220,13 +265,14 @@ func MSetWithTTL(ctx context.Context, values map[string]interface{}, ttl time.Du
 	}
 
 	if cacheType == TypeRedis && redisClient != nil {
-		ctx, cancel := withOpTimeout(ctx)
-		defer cancel()
-		_, err := redisClient.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-			for key, data := range encoded {
-				pipe.Set(ctx, compose(key), data, ttl)
-			}
-			return nil
+		c := redisClient
+		_, err := run(ctx, func(ctx context.Context) ([]redis.Cmder, error) {
+			return c.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+				for key, data := range encoded {
+					pipe.Set(ctx, compose(key), data, ttl)
+				}
+				return nil
+			})
 		})
 		return err
 	}
@@ -240,9 +286,10 @@ func MSetWithTTL(ctx context.Context, values map[string]interface{}, ttl time.Du
 }
 
 func Get(ctx context.Context, key string, container interface{}) error {
-	ctx, cancel := withOpTimeout(ctx)
-	defer cancel()
-	data, err := cacheManager.Get(ctx, compose(key))
+	m := cacheManager
+	data, err := run(ctx, func(ctx context.Context) (string, error) {
+		return m.Get(ctx, compose(key))
+	})
 	if err != nil && err.Error() == store.NOT_FOUND_ERR {
 		return ErrorNotFound
 	} else if err != nil {
@@ -252,9 +299,11 @@ func Get(ctx context.Context, key string, container interface{}) error {
 }
 
 func Delete(ctx context.Context, key string) error {
-	ctx, cancel := withOpTimeout(ctx)
-	defer cancel()
-	return cacheManager.Delete(ctx, compose(key))
+	m := cacheManager
+	_, err := run(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, m.Delete(ctx, compose(key))
+	})
+	return err
 }
 
 // MGet retrieves multiple values of the same type from the cache in a single operation.
@@ -295,10 +344,10 @@ func mgetRedis[T any](ctx context.Context, keys []string) ([]T, error) {
 		composedKeys[i] = compose(key)
 	}
 
-	ctx, cancel := withOpTimeout(ctx)
-	defer cancel()
-	// Use Redis MGET
-	vals, err := redisClient.MGet(ctx, composedKeys...).Result()
+	c := redisClient
+	vals, err := run(ctx, func(ctx context.Context) ([]interface{}, error) {
+		return c.MGet(ctx, composedKeys...).Result()
+	})
 	if err != nil {
 		return nil, err
 	}
