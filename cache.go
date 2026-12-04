@@ -24,6 +24,7 @@ var redisClient *redis.Client
 var localCache *ristretto.Cache
 var localNX sync.Mutex
 var opTimeout, longOpTimeout, detachTimeout time.Duration
+var poolSize uint32
 
 const defaultPrefix = "default"
 
@@ -100,6 +101,7 @@ func Initialize(c *Config) {
 			opts.DialTimeout = longOpTimeout
 		}
 		redisClient = redis.NewClient(opts)
+		poolSize = uint32(redisClient.Options().PoolSize) // go-redis fills in its default
 		cacheStore = redis_store.NewRedis(redisClient)
 	default:
 		panic(fmt.Errorf("unknown cache type"))
@@ -152,25 +154,31 @@ type result[T any] struct {
 // run calls fn on Redis. The caller waits OpTimeout (LongOpTimeout under
 // WithLongOpTimeout) or until ctx ends.
 //
-// While the pool holds an idle connection, fn runs under that bound itself.
-// Otherwise it likely sets up a new connection, and goes on in the background
-// for up to detachTimeout, ctx's cancellation aside. A connection that a slow
-// network keeps from finishing its handshake within OpTimeout is then still
-// set up and pooled, instead of being thrown away on every try: after a stall,
-// on a link of 20ms or more, that was the difference between recovering and
-// failing every operation. So a write the caller saw time out may still reach
+// fn goes on in the background for up to detachTimeout, ctx's cancellation
+// aside, only when it likely sets up a new connection: the pool holds no idle
+// connection and is not full. A connection that a slow network keeps from
+// finishing its handshake within OpTimeout is then still set up and pooled,
+// instead of being thrown away on every try: after a stall, on a link of 20ms
+// or more, that was the difference between recovering and failing every
+// operation. So a write the caller saw time out may still reach
 // Redis up to detachTimeout later.
 //
-// The background costs a goroutine and its context on every operation, which
-// a busy CPU felt on a healthy Redis; hence the idle connection check.
+// Otherwise fn runs under the caller's bound itself. With an idle connection,
+// the background would only cost a goroutine and its context, which a busy CPU
+// felt on a healthy Redis. On a full pool, fn waits for a connection in use; in
+// the background it would hold its place in that queue, and then a connection,
+// up to detachTimeout after its caller gave up, so on a slow Redis with traffic
+// enough the queue grew until even LongOpTimeout ran out waiting.
 func run[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
 	if opTimeout <= 0 {
 		return fn(ctx)
 	}
 	wait, cancel := withOpTimeout(ctx)
 	defer cancel()
-	if c := redisClient; c != nil && c.PoolStats().IdleConns > 0 {
-		return fn(wait)
+	if c := redisClient; c != nil {
+		if s := c.PoolStats(); s.IdleConns > 0 || s.TotalConns >= poolSize {
+			return fn(wait)
+		}
 	}
 	done := make(chan result[T], 1) // a late fn must not block
 	go func() {

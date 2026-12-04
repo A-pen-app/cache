@@ -130,3 +130,48 @@ func TestATimedOutWriteMayLandLater(t *testing.T) {
 		t.Error("the write did not land")
 	}
 }
+
+// On a full pool an operation waits for a connection in use. Its caller's
+// bound must end that wait: waiting on in the background, the plain Gets on a
+// slow Redis took the connections a long operation was waiting for, until it
+// timed out too.
+func TestLongOpTimeoutGetsAConnectionFromAFullPool(t *testing.T) {
+	mr := miniredis.RunT(t)
+	p := newLagProxy(t, mr.Addr())
+	Initialize(&Config{Prefix: "test", Type: TypeRedis, RedisURL: p.addr(), PoolSize: 10, OpTimeout: testOpTimeout, LongOpTimeout: testLongOpTimeout})
+	t.Cleanup(Finalize)
+	if err := Set(context.Background(), "k", 7); err != nil {
+		t.Fatal(err)
+	}
+	p.set(150 * time.Millisecond) // a plain Get never makes it; 10 connections serve 66 a second
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var v int
+				Get(context.Background(), "k", &v)
+			}()
+		}
+	}()
+	defer wg.Wait()
+	defer close(stop)
+	time.Sleep(500 * time.Millisecond)
+	long := WithLongOpTimeout(context.Background())
+	for i := 0; i < 5; i++ {
+		if err := SetWithTTL(long, "long", i, time.Minute); err != nil {
+			t.Errorf("long SetWithTTL %d: %v", i, err)
+		}
+	}
+}
