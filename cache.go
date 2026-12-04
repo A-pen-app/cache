@@ -150,19 +150,28 @@ type result[T any] struct {
 }
 
 // run calls fn on Redis. The caller waits OpTimeout (LongOpTimeout under
-// WithLongOpTimeout) or until ctx ends, while fn goes on in the background for
-// up to detachTimeout, ctx's cancellation aside. A connection that a slow
+// WithLongOpTimeout) or until ctx ends.
+//
+// While the pool holds an idle connection, fn runs under that bound itself.
+// Otherwise it likely sets up a new connection, and goes on in the background
+// for up to detachTimeout, ctx's cancellation aside. A connection that a slow
 // network keeps from finishing its handshake within OpTimeout is then still
 // set up and pooled, instead of being thrown away on every try: after a stall,
 // on a link of 20ms or more, that was the difference between recovering and
 // failing every operation. So a write the caller saw time out may still reach
 // Redis up to detachTimeout later.
+//
+// The background costs a goroutine and its context on every operation, which
+// a busy CPU felt on a healthy Redis; hence the idle connection check.
 func run[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
 	if opTimeout <= 0 {
 		return fn(ctx)
 	}
 	wait, cancel := withOpTimeout(ctx)
 	defer cancel()
+	if c := redisClient; c != nil && c.PoolStats().IdleConns > 0 {
+		return fn(wait)
+	}
 	done := make(chan result[T], 1) // a late fn must not block
 	go func() {
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), detachTimeout)
