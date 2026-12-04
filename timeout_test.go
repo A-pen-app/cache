@@ -148,8 +148,14 @@ func TestOpTimeoutZeroKeepsDefaults(t *testing.T) {
 // dial error until its background probe gets through. Redis comes back here
 // while such a probe is stuck dialing.
 func TestRecoversWhileAProbeIsStuck(t *testing.T) {
+	for name, long := range map[string]time.Duration{"OpTimeout": 0, "LongOpTimeout": testLongOpTimeout} {
+		t.Run(name, func(t *testing.T) { recoversWhileAProbeIsStuck(t, long) })
+	}
+}
+
+func recoversWhileAProbeIsStuck(t *testing.T, long time.Duration) {
 	mr := miniredis.RunT(t)
-	Initialize(&Config{Prefix: "test", Type: TypeRedis, RedisURL: mr.Addr(), PoolSize: 2, OpTimeout: testOpTimeout})
+	Initialize(&Config{Prefix: "test", Type: TypeRedis, RedisURL: mr.Addr(), PoolSize: 2, OpTimeout: testOpTimeout, LongOpTimeout: long})
 	t.Cleanup(Finalize)
 
 	up := make(chan struct{})
@@ -188,7 +194,9 @@ func TestRecoversWhileAProbeIsStuck(t *testing.T) {
 		var v int
 		return Get(context.Background(), "k", &v)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	// Newer go-redis dials for a caller in the background, 5 attempts of up to
+	// DialTimeout each, and counts a failure only after the last one.
+	deadline := time.Now().Add(6*dialTimeout + 5*time.Second)
 	for stuck := false; !stuck; {
 		get()
 		select {
@@ -205,7 +213,8 @@ func TestRecoversWhileAProbeIsStuck(t *testing.T) {
 	start := time.Now()
 	for {
 		err := get()
-		if took := time.Since(start); took > 2*time.Second {
+		// A failed probe sleeps a second before it dials again.
+		if took := time.Since(start); took > dialTimeout+time.Second+500*time.Millisecond {
 			t.Fatalf("not recovered after %v: %v", took, err)
 		}
 		if err == ErrorNotFound {

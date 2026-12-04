@@ -23,7 +23,7 @@ var cacheType Type
 var redisClient *redis.Client
 var localCache *ristretto.Cache
 var localNX sync.Mutex
-var opTimeout time.Duration
+var opTimeout, longOpTimeout time.Duration
 
 const defaultPrefix = "default"
 
@@ -45,6 +45,12 @@ type Config struct {
 	// connection, dialing, the handshake, the command and its retries. 0 leaves
 	// go-redis's own per-step timeouts. Local caches ignore it.
 	OpTimeout time.Duration
+
+	// LongOpTimeout bounds instead the operations whose context went through
+	// WithLongOpTimeout, for callers that would rather wait than lose the write,
+	// such as a login lockout. 0 gives them OpTimeout too. It must not be shorter
+	// than OpTimeout, and needs OpTimeout set.
+	LongOpTimeout time.Duration
 }
 
 func Initialize(c *Config) {
@@ -55,7 +61,10 @@ func Initialize(c *Config) {
 	}
 
 	var cacheStore store.StoreInterface
-	opTimeout = 0
+	opTimeout, longOpTimeout = 0, 0
+	if c.LongOpTimeout != 0 && (c.OpTimeout <= 0 || c.LongOpTimeout < c.OpTimeout) {
+		panic(fmt.Errorf("cache: LongOpTimeout %v needs an OpTimeout no longer than it, got %v", c.LongOpTimeout, c.OpTimeout))
+	}
 
 	switch c.Type {
 	case TypeLocal:
@@ -80,10 +89,14 @@ func Initialize(c *Config) {
 		}
 		if c.OpTimeout > 0 {
 			opTimeout = c.OpTimeout
+			longOpTimeout = max(c.LongOpTimeout, c.OpTimeout)
 			opts.ContextTimeoutEnabled = true
 			// go-redis redials in the background once the pool has failed often
 			// enough, outside any caller's context; DialTimeout is what bounds it.
-			opts.DialTimeout = c.OpTimeout
+			// A dial for a caller is bounded by its context as well, so the
+			// longest operation sets it: a shorter one would fail long operations
+			// on a slow network.
+			opts.DialTimeout = longOpTimeout
 		}
 		redisClient = redis.NewClient(opts)
 		cacheStore = redis_store.NewRedis(redisClient)
@@ -107,9 +120,21 @@ func compose(key string) string {
 	return keyPrefix + ":" + key
 }
 
+type longOpKey struct{}
+
+// WithLongOpTimeout makes the cache operations under ctx wait up to
+// Config.LongOpTimeout instead of Config.OpTimeout. ctx's own deadline still
+// applies.
+func WithLongOpTimeout(ctx context.Context) context.Context {
+	return context.WithValue(ctx, longOpKey{}, true)
+}
+
 func withOpTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if opTimeout <= 0 {
 		return ctx, func() {}
+	}
+	if long, _ := ctx.Value(longOpKey{}).(bool); long {
+		return context.WithTimeout(ctx, longOpTimeout)
 	}
 	return context.WithTimeout(ctx, opTimeout)
 }
@@ -169,6 +194,7 @@ func SetNXWithTTL(ctx context.Context, key string, value interface{}, ttl time.D
 
 	localNX.Lock()
 	defer localNX.Unlock()
+	localCache.Wait() // a plain Set just before is applied later too
 	if _, found := localCache.Get(compose(key)); found {
 		return false, nil
 	}
